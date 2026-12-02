@@ -1,6 +1,8 @@
 import std/[algorithm, os, sets, strutils, tables]
 import ./ignore
 import ./util
+when defined(windows):
+  import ./windowslinks
 when defined(macosx):
   import ./bulkread
 
@@ -54,8 +56,9 @@ proc relFromRepo(root, absPath: string): string =
   if rel.len > 0 and (rel[0] == '/' or rel[0] == '\\'): rel = rel[1 .. ^1]
   rel
 
-proc isExec(perms: set[FilePermission]): bool =
-  fpUserExec in perms or fpGroupExec in perms or fpOthersExec in perms
+when not defined(windows):
+  proc isExec(perms: set[FilePermission]): bool =
+    fpUserExec in perms or fpGroupExec in perms or fpOthersExec in perms
 
 proc newWalkContext*(opts: WalkOptions, gi, ex: IgnoreMatcher): WalkContext =
   WalkContext(opts: opts, gi: gi, ex: ex)
@@ -88,13 +91,17 @@ proc handleEntry(w: var DirWalk, name: string, isDir, isLink: bool) =
     var n = Node(name: name, kind: kLink, depth: w.depth + 1,
                  hidden: isHidden, ignored: isIgn)
     try:
-      n.linkTarget = expandSymlink(path)
+      when defined(windows):
+        n.linkTarget = readLinkTarget(path)
+      else:
+        n.linkTarget = expandSymlink(path)
     except CatchableError:
       discard
     try:
       let fi = getFileInfo(path, followSymlink = true)
       n.size = fi.size
-      n.exec = isExec(fi.permissions)
+      when not defined(windows):
+        n.exec = isExec(fi.permissions)
     except CatchableError:
       discard
     w.entries.add n
@@ -111,7 +118,8 @@ proc handleEntry(w: var DirWalk, name: string, isDir, isLink: bool) =
     try:
       let li = getFileInfo(path, followSymlink = false)
       n.size = li.size
-      n.exec = isExec(li.permissions)
+      when not defined(windows):
+        n.exec = isExec(li.permissions)
     except CatchableError:
       discard
     w.entries.add n

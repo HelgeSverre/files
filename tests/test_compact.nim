@@ -1,4 +1,6 @@
 import std/[os, osproc, strtabs, strutils, tempfiles, unittest]
+when defined(windows):
+  import std/[widestrs, winlean]
 
 suite "compact CLI integration":
   test "filtering, depth, environment, and statistics use real filesystem paths":
@@ -42,3 +44,25 @@ suite "compact CLI integration":
     let (explicit, explicitCode) = execCmdEx(cmd & " --compact", env = env)
     check explicitCode == 0
     check explicit == normal
+    when defined(windows):
+      check "Model.kt*" notin normal
+      check "notes.txt*" notin normal
+
+      # Unprivileged creation works with Developer Mode. Elevated runs also
+      # exercise this fixture, even when Developer Mode is disabled.
+      let directoryLink = newWideCString(root / "directory-link")
+      let directoryTarget = newWideCString("src")
+      let created = createSymbolicLinkW(directoryLink, directoryTarget, 3)
+      let creationError = getLastError()
+      if created != 0:
+        defer: check removeDirectoryW(directoryLink) != 0
+        let danglingLink = newWideCString(root / "dangling-link")
+        let danglingTarget = newWideCString("missing-é.txt")
+        require createSymbolicLinkW(danglingLink, danglingTarget, 2) != 0
+        let (links, linksCode) = execCmdEx(cmd & " --no-compact", env = env)
+        check linksCode == 0
+        check "directory-link → src\n" in links
+        check "dangling-link → missing-é.txt\n" in links
+        check links.count("Model.kt") == 1
+      else:
+        check creationError == 1314 # ERROR_PRIVILEGE_NOT_HELD
