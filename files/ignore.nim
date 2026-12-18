@@ -72,79 +72,71 @@ proc classMatches(cls: string, neg: bool, ch: char): bool =
   if neg: return not inSet
   inSet
 
-proc segMatch(toks: seq[GlobTok], s: string, cs: int, cl: int): bool =
-  proc inner(ti, si: int): bool =
-    if ti == toks.len: return si == cl
-    let t = toks[ti]
-    case t.kind
-    of tkStar:
-      for k in si .. cl:
-        if inner(ti + 1, k): return true
-      return false
-    of tkQuest:
-      if si < cl: return inner(ti + 1, si + 1)
-      return false
-    of tkClass:
-      if si < cl and classMatches(t.cls, t.neg, s[cs + si]):
-        return inner(ti + 1, si + 1)
-      return false
-    of tkLit:
-      if si < cl and s[cs + si] == t.lit: return inner(ti + 1, si + 1)
-      return false
-    of tkDStar:
-      # Unreachable: `**` is handled at the segment level, never inside one.
-      return false
-  inner(0, 0)
+proc matchesChar(t: GlobTok, ch: char): bool =
+  case t.kind
+  of tkLit: t.lit == ch
+  of tkQuest: true
+  of tkClass: classMatches(t.cls, t.neg, ch)
+  of tkStar, tkDStar: false
 
-proc segListMatch(pat: seq[seq[GlobTok]], s: string, spans: SpanBuf,
-                  ps: int, pc: int): bool =
-  proc inner(pi, si: int): bool =
-    if pi == pat.len: return si == pc
-    let seg = pat[pi]
-    if seg.len == 1 and seg[0].kind == tkDStar:
-      let isLast = pi == pat.len - 1
-      let minConsume = if isLast and pat.len > 1: 1 else: 0
-      for k in (si + minConsume) .. pc:
-        if inner(pi + 1, k): return true
-      return false
+proc segMatch(toks: seq[GlobTok], s: string, cs, cl: int): bool =
+  # Work backwards so common *.ext rules can reject a name at its suffix.
+  # A star starts empty. On mismatch let the most recent star eat one more
+  # byte and retry the tokens to its left.
+  var ti = toks.high
+  var si = cs + cl - 1
+  var star = -1
+  var retry = si
+  while si >= cs:
+    if ti >= 0 and toks[ti].kind == tkStar:
+      if ti == 0: return true
+      star = ti
+      retry = si
+      dec ti
+    elif ti >= 0 and matchesChar(toks[ti], s[si]):
+      dec ti
+      dec si
+    elif star >= 0:
+      dec retry
+      si = retry
+      ti = star - 1
     else:
-      if si < pc:
-        let (cs, cl) = spans[ps + si]
-        if segMatch(seg, s, cs, cl):
-          return inner(pi + 1, si + 1)
       return false
-  inner(0, 0)
+  while ti >= 0 and toks[ti].kind == tkStar: dec ti
+  ti < 0
+
+proc isDoubleStar(seg: seq[GlobTok]): bool =
+  seg.len == 1 and seg[0].kind == tkDStar
 
 proc ruleMatchesPath(pat: Pattern, s: string, spans: SpanBuf,
-                     ps: int, pc: int, isDir: bool): bool =
-  if pc == 0: return false
-  var minLen = 0
-  for seg in pat.segs:
-    if not (seg.len == 1 and seg[0].kind == tkDStar):
-      inc minLen
-  if pat.anchored:
-    for i in max(minLen, 1) .. pc:
-      let targetIsDir = i < pc or isDir
-      if pat.dirOnly and not targetIsDir: continue
-      if segListMatch(pat.segs, s, spans, ps, i): return true
-    return false
-  else:
-    for i in max(minLen, 1) .. pc:
-      let targetIsDir = i < pc or isDir
-      if pat.dirOnly and not targetIsDir: continue
-      for st in 0 .. (i - minLen):
-        if segListMatch(pat.segs, s, spans, ps + st, i - st): return true
-    return false
-
-proc containsComponent(s, sub: string): bool =
-  var start = 0
-  while true:
-    let idx = s.find(sub, start)
-    if idx < 0: return false
-    let before = idx == 0 or isSep(s[idx - 1])
-    let after = idx + sub.len == s.len or isSep(s[idx + sub.len])
-    if before and after: return true
-    start = idx + sub.len
+                     start, total: int, isDir: bool): bool =
+  # A match on an ancestor applies to its descendants. Scan for a matching
+  # prefix once, excluding the final file for directory-only rules.
+  let stop = if pat.dirOnly and not isDir: total - 1 else: total
+  var pos = start
+  var pi = 0
+  # Unanchored rules behave as though they start with **/. As with * in
+  # segMatch, only the most recent ** needs to expand on a mismatch.
+  var afterStar = if pat.anchored: -1 else: 0
+  var retry = start
+  while pos < stop:
+    let (cs, cl) = spans[pos]
+    if isDoubleStar(pat.segs[pi]):
+      if pi == pat.segs.high: return true  # trailing /** requires a child
+      inc pi
+      afterStar = pi
+      retry = pos
+    elif segMatch(pat.segs[pi], s, cs, cl):
+      inc pi
+      if pi == pat.segs.len: return true
+      inc pos
+    elif afterStar >= 0:
+      inc retry
+      pos = retry
+      pi = afterStar
+    else:
+      return false
+  false
 
 # --- parsing ---
 
@@ -337,21 +329,15 @@ proc ruleLiteral*(m: IgnoreMatcher, idx: int): string = m.ruleLiteral[idx]
 proc isIgnoredActive*(m: IgnoreMatcher, act: seq[int], absPath: string,
                       isDir: bool): bool =
   ## Full matcher restricted to a set of rule indices (already base-scoped).
+  if act.len == 0: return false
   var spans: SpanBuf
   let total = componentSpans(absPath, spans)
   if total == 0: return false
   var last = false
   for i in act:
     let r = m.rules[i]
-    let base = r.base
-    if base.len > 0:
-      if absPath.len < base.len: continue
-      if not absPath.startsWith(base): continue
-      if absPath.len > base.len and not isSep(absPath[base.len]): continue
-    let lit = m.ruleLiteral[i]
-    if lit.len > 0 and not containsComponent(absPath, lit): continue
-    if r.baseComponentCount >= total: continue
-    if ruleMatchesPath(r.pat, absPath, spans, r.baseComponentCount, total - r.baseComponentCount, isDir):
+    if r.baseComponentCount >= total or not baseCovers(r.base, absPath): continue
+    if ruleMatchesPath(r.pat, absPath, spans, r.baseComponentCount, total, isDir):
       last = not r.pat.negate
   last
 
@@ -387,9 +373,6 @@ proc entryIgnored*(m: IgnoreMatcher, active: seq[int], name: string, isDir: bool
   for idx in active:
     let r = m.rules[idx]
     if r.pat.dirOnly and not isDir: continue
-    let seg = r.pat.segs[0]
-    if seg.len == 1 and seg[0].kind == tkDStar:
-      last = not r.pat.negate
-    elif segMatch(seg, name, 0, name.len):
+    if isDoubleStar(r.pat.segs[0]) or segMatch(r.pat.segs[0], name, 0, name.len):
       last = not r.pat.negate
   last

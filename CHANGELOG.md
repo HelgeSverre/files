@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+- Speed up large directory walks by reusing entry paths and matching
+  `.gitignore` and `-I` patterns without copying path buffers or testing
+  every possible prefix separately.
+
 ## [0.4.1] - 2026-12-02
 
 ### Fixed

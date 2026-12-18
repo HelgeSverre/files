@@ -82,6 +82,31 @@ suite "gitignore matcher":
     check matcher.isIgnored("/repo/a/x/y/b", false)
     check not matcher.isIgnored("/repo/b", false)
 
+  test "double stars retry a partial match and allow an empty middle":
+    let matcher = m()
+    matcher.addRule("/repo", "**/src/**/test/file?.nim")
+    check matcher.isIgnored("/repo/src/test/file1.nim", false)
+    check matcher.isIgnored("/repo/a/src/b/test/test/file2.nim", false)
+    check not matcher.isIgnored("/repo/a/src/test/file12.nim", false)
+
+  test "trailing directory-only double star needs a child directory":
+    let matcher = m()
+    matcher.addRule("/repo", "a/**/")
+    check not matcher.isIgnored("/repo/a", true)
+    check not matcher.isIgnored("/repo/a/b", false)
+    check matcher.isIgnored("/repo/a/b", true)
+    check matcher.isIgnored("/repo/a/b/c", false)
+
+  test "anchored exceptions and basename globs apply throughout a subtree":
+    let matcher = m()
+    matcher.addRule("/repo", "/agent/fixtures/*")
+    matcher.addRule("/repo", "!/agent/fixtures/keep/")
+    matcher.addRule("/repo", "*.[mM][hH][tT]")
+    check matcher.isIgnored("/repo/agent/fixtures/skip/file.txt", false)
+    check not matcher.isIgnored("/repo/agent/fixtures/keep/file.txt", false)
+    check matcher.isIgnored("/repo/agent/fixtures/keep/file.MhT", false)
+    check not matcher.isIgnored("/repo/agent/specs/a/b/c/file.txt", false)
+
   test "question mark":
     var matcher = m()
     matcher.addRule("/repo", "file?.txt")
@@ -132,6 +157,17 @@ suite "gitignore matcher":
     check matcher.isIgnored("/repo/axb", false)
     check not matcher.isIgnored("/repo/a/x/b", false)
     check not matcher.isIgnored("/repo/a/b", false)
+
+  test "multiple stars can expand or match empty in both matcher paths":
+    let matcher = m()
+    matcher.addRule("/repo", "ab*cd*ef?.[ch]")
+    let state = matcher.initialState("/repo")
+    for name in ["abcdef1.c", "abxxcdyycdzzef2.h", "abxycdef3.c"]:
+      check matcher.entryIgnored(state.alwaysRules, name, false)
+      check matcher.isIgnored("/repo/sub/" & name, false)
+    for name in ["zabcdef1.c", "abef1.c", "abcdef.c", "abcdef1.cpp"]:
+      check not matcher.entryIgnored(state.alwaysRules, name, false)
+      check not matcher.isIgnored("/repo/sub/" & name, false)
 
   test "trailing slash after strip":
     var matcher = m()

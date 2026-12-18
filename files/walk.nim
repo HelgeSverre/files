@@ -74,19 +74,21 @@ proc handleEntry(w: var DirWalk, name: string, isDir, isLink: bool) =
   let ex = ctx.ex
   if w.depth == 0 and name == ".git": return
   let isHidden = name.startsWith(".")
+  if isHidden and not ctx.opts.showAll: return
   let giHit = gi != nil and name in w.giState.literals
   let exHit = ex != nil and name in w.exState.literals
   let needFull = w.fullCheck or giHit or exHit
+  var path: string
   var isIgn: bool
   if needFull:
-    isIgn = (gi != nil and gi.isIgnoredActive(w.giState.active, w.dir / name, isDir)) or
-            (ex != nil and ex.isIgnoredActive(w.exState.active, w.dir / name, isDir))
+    path = w.dir / name
+    isIgn = (gi != nil and gi.isIgnoredActive(w.giState.active, path, isDir)) or
+            (ex != nil and ex.isIgnoredActive(w.exState.active, path, isDir))
   else:
     isIgn = (gi != nil and gi.entryIgnored(w.giState.alwaysRules, name, isDir)) or
             (ex != nil and ex.entryIgnored(w.exState.alwaysRules, name, isDir))
-  if (isHidden or isIgn) and not ctx.opts.showAll:
-    return
-  let path = w.dir / name
+  if isIgn and not ctx.opts.showAll: return
+  if not needFull: path = w.dir / name
   if isLink:
     var n = Node(name: name, kind: kLink, depth: w.depth + 1,
                  hidden: isHidden, ignored: isIgn)
