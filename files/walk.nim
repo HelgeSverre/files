@@ -4,12 +4,15 @@ import ./util
 when defined(windows):
   import ./windowslinks
 when defined(macosx):
+  import std/[atomics, typedthreads]
   import ./bulkread
 
 type
   Kind* = enum kDir, kFile, kLink
 
-  Node* = ref object
+  # Children never point to their parents. Keep worker-built trees out of
+  # ORC's thread-local cycle tracking when ownership passes to the caller.
+  Node* {.acyclic.} = ref object
     name*: string
     kind*: Kind
     size*: int64
@@ -64,9 +67,10 @@ proc newWalkContext*(opts: WalkOptions, gi, ex: IgnoreMatcher): WalkContext =
   WalkContext(opts: opts, gi: gi, ex: ex)
 
 proc collectNode*(ctx: WalkContext, parentGi, parentEx: ActiveState,
-                  dir: string, depth: int, fullCheck: bool): Node
+                  dir: string, depth: int, fullCheck: bool): Node {.gcsafe.}
 
-proc handleEntry(w: var DirWalk, name: string, isDir, isLink: bool) =
+proc handleEntry(w: var DirWalk, name: string, isDir, isLink: bool,
+                 size: int64 = -1, exec = false) =
   ## Inspect one directory entry: decide if it is hidden/ignored, build its
   ## node, and recurse into subdirectories.
   let ctx = w.ctx
@@ -88,7 +92,7 @@ proc handleEntry(w: var DirWalk, name: string, isDir, isLink: bool) =
     isIgn = (gi != nil and gi.entryIgnored(w.giState.alwaysRules, name, isDir)) or
             (ex != nil and ex.entryIgnored(w.exState.alwaysRules, name, isDir))
   if isIgn and not ctx.opts.showAll: return
-  if not needFull: path = w.dir / name
+  if not needFull and (isDir or isLink or size < 0): path = w.dir / name
   if isLink:
     var n = Node(name: name, kind: kLink, depth: w.depth + 1,
                  hidden: isHidden, ignored: isIgn)
@@ -117,14 +121,88 @@ proc handleEntry(w: var DirWalk, name: string, isDir, isLink: bool) =
   else:
     var n = Node(name: name, kind: kFile, depth: w.depth + 1,
                  hidden: isHidden, ignored: isIgn)
-    try:
-      let li = getFileInfo(path, followSymlink = false)
-      n.size = li.size
-      when not defined(windows):
-        n.exec = isExec(li.permissions)
-    except CatchableError:
-      discard
+    if size >= 0:
+      n.size = size
+      n.exec = exec
+    else:
+      try:
+        let li = getFileInfo(path, followSymlink = false)
+        n.size = li.size
+        when not defined(windows):
+          n.exec = isExec(li.permissions)
+      except CatchableError:
+        discard
     w.entries.add n
+
+when defined(macosx):
+  # Parallelize only at the root to bound threads and open descriptors.
+  const WalkWorkers = 8
+  type
+    RootQueue = ref object
+      entries: seq[BulkEntry]
+      next: Atomic[int]
+
+    RootWorker = ref object
+      queue: RootQueue
+      walk: DirWalk
+
+  proc handleBulk(w: var DirWalk, e: BulkEntry) =
+    handleEntry(w, e.name, e.kind == okDir, e.kind == okLink, e.size, e.exec)
+
+  proc hasGitignore(raw: seq[BulkEntry]): bool =
+    # Let loadGitignore resolve case sensitivity on the actual filesystem.
+    for e in raw:
+      if e.name.len == ".gitignore".len and cmpIgnoreCase(e.name, ".gitignore") == 0:
+        return true
+
+  proc drain(w: var DirWalk, queue: RootQueue) =
+    while true:
+      let i = queue.next.fetchAdd(1, moRelaxed)
+      if i >= queue.entries.len: break
+      w.handleBulk(queue.entries[i])
+
+  proc runWorker(worker: RootWorker) {.thread.} =
+    worker.walk.drain(worker.queue)
+
+  proc copyMatcher(m: IgnoreMatcher): IgnoreMatcher =
+    if m != nil:
+      new(result)
+      result[] = m[]
+
+  proc walkInParallel(w: var DirWalk, raw: sink seq[BulkEntry]) =
+    # Workers share the immutable root listing. Each owns its matcher so
+    # loading nested ignore files cannot affect a sibling's rules.
+    let queue = RootQueue(entries: move(raw))
+    var workers: array[WalkWorkers - 1, RootWorker]
+    var threads: array[WalkWorkers - 1, Thread[RootWorker]]
+    var started = 0
+    for i in 0 ..< workers.len:
+      var opts = w.ctx.opts
+      opts.gitignore = copyMatcher(w.ctx.gi)
+      opts.extra = copyMatcher(w.ctx.ex)
+      let ctx = newWalkContext(opts, opts.gitignore, opts.extra)
+      workers[i] = RootWorker(queue: queue, walk: DirWalk(ctx: ctx, dir: w.dir,
+        giState: w.giState, exState: w.exState, fullCheck: w.fullCheck))
+      try:
+        createThread(threads[i], runWorker, workers[i])
+        inc started
+      except ResourceExhaustedError:
+        break
+    try:
+      w.drain(queue)
+    finally:
+      for i in 0 ..< started:
+        joinThread(threads[i])
+    for i in 0 ..< started:
+      w.entries.add workers[i].walk.entries
+
+  proc shouldParallelize(w: DirWalk, raw: seq[BulkEntry]): bool =
+    if w.depth != 0 or w.ctx.opts.maxDepth == 1: return false
+    var dirs = 0
+    for e in raw:
+      if e.kind == okDir and (w.ctx.opts.showAll or not e.name.startsWith(".")):
+        inc dirs
+        if dirs >= WalkWorkers: return true
 
 proc walkDirEnum(w: var DirWalk) =
   ## Portable fallback enumeration for platforms without getattrlistbulk.
@@ -166,10 +244,15 @@ proc collectNode*(ctx: WalkContext, parentGi, parentEx: ActiveState,
   result = Node(name: baseName(dir), kind: kDir, depth: depth)
   let gi = ctx.gi
   let ex = ctx.ex
-  if gi != nil:
-    gi.loadGitignore(dir)
   if ctx.opts.maxDepth >= 0 and depth >= ctx.opts.maxDepth:
     return
+  when defined(macosx):
+    var raw: seq[BulkEntry]
+    let useBulk = listDirBulk(dir, raw)
+    let checkIgnore = not useBulk or raw.hasGitignore()
+  else:
+    const checkIgnore = true
+  if gi != nil and checkIgnore: gi.loadGitignore(dir)
   var w = DirWalk(ctx: ctx, dir: dir, depth: depth)
   w.giState = if gi != nil:
                 (if depth == 0: gi.initialState(dir)
@@ -181,10 +264,11 @@ proc collectNode*(ctx: WalkContext, parentGi, parentEx: ActiveState,
               else: ActiveState()
   w.fullCheck = fullCheck or w.giState.complex or w.exState.complex
   when defined(macosx):
-    var raw: seq[BulkEntry]
-    if listDirBulk(dir, raw):
-      for e in raw:
-        handleEntry(w, e.name, e.kind == okDir, e.kind == okLink)
+    if useBulk:
+      if w.shouldParallelize(raw):
+        w.walkInParallel(move(raw))
+      else:
+        for e in raw: w.handleBulk(e)
       finishDir(w, result)
       return
   walkDirEnum(w)

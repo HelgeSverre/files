@@ -83,7 +83,7 @@ proc finishGit(rs: var RunState) =
   rs.branch = rs.gitJob.branch
   rs.changed = assignStatuses(rs.root, rs.repoRoot, rs.absRoot, rs.statuses)
 
-proc renderTreeOutput(rs: RunState): string =
+proc writeTreeOutput(rs: RunState) =
   let tty = isatty(stdout)
   let color = colorEnabled(rs.cli.colorMode, tty)
   let termW = if tty: terminalWidth() else: 0
@@ -93,7 +93,8 @@ proc renderTreeOutput(rs: RunState): string =
                             termWidth: if termW > 0: termW else: 100000)
   var lines: seq[Line]
   renderTree(rs.root, ropts, lines)
-  renderOutput(lines, ropts)
+  for batch in outputChunks(lines, ropts):
+    stdout.write(batch)
 
 proc footer(rs: RunState): string =
   var dirs, files = 0
@@ -129,7 +130,7 @@ proc main() =
   startGitFetch(rs)
   walkTree(rs)
   finishGit(rs)
-  stdout.write(renderTreeOutput(rs))
+  writeTreeOutput(rs)
   stdout.write(footer(rs) & "\n")
 
 when isMainModule:

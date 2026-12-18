@@ -7,10 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-18
+
 ### Performance
 - Speed up large directory walks by reusing entry paths and matching
   `.gitignore` and `-I` patterns without copying path buffers or testing
   every possible prefix separately.
+- On macOS, read file sizes and executable bits during directory enumeration
+  and walk independent top-level folders with up to eight workers.
+- Reduce memory use on large trees by formatting lines once and writing
+  output in batches while keeping file sizes aligned.
 
 ## [0.4.1] - 2026-12-02
 
@@ -139,7 +145,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release CI building binaries for macOS (arm64 + x86_64) and Linux
   (arm64 + x86_64), plus an install script
 
-[Unreleased]: https://github.com/HelgeSverre/files/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/HelgeSverre/files/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/HelgeSverre/files/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/HelgeSverre/files/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/HelgeSverre/files/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/HelgeSverre/files/compare/v0.3.0...v0.3.1

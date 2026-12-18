@@ -9,17 +9,11 @@ type
   ColorTheme* = enum
     ctRainbow, ctBlue, ctPurple, ctGreen, ctRed, ctOrange, ctYellow
 
-  Chunk = object
-    txt: string
-    fg: string
-    dim: bool
-    bold: bool
-    w: int
-
   Line* = object
-    chunks: seq[Chunk]
+    text: string
     contentLen: int
     size: int64
+    color: bool
     hasSize: bool
 
   RenderOptions* = object
@@ -89,8 +83,16 @@ proc dirColor(theme: ColorTheme, depth: int): string =
 
 proc addChunk(l: var Line, txt: string, fg = "", dim = false, bold = false) =
   if txt.len == 0: return
-  l.chunks.add Chunk(txt: txt, fg: fg, dim: dim, bold: bold, w: displayWidth(txt))
-  l.contentLen += l.chunks[^1].w
+  # Only the size column depends on later lines. Encode the rest now, keeping
+  # its display width separate from the UTF-8 bytes and ANSI escapes.
+  let styled = l.color and (fg.len > 0 or bold or dim)
+  if styled:
+    l.text.add fg
+    if bold: l.text.add "\e[1m"
+    if dim: l.text.add "\e[2m"
+  l.text.add txt
+  if styled: l.text.add AnsiReset
+  l.contentLen += displayWidth(txt)
 
 proc truncateRun(s: string, maxW: int): (string, int) =
   if maxW <= 0: return ("", 0)
@@ -163,25 +165,23 @@ proc badge(xy: string): (string, string) =
     return ($x & $y, Red)
   ("", "")
 
-proc emitNode(n: Node, prefix: seq[Chunk], isLast: bool, opts: RenderOptions,
+proc emitNode(n: Node, prefix: Line, isLast: bool, opts: RenderOptions,
               lines: var seq[Line], budget: int) =
-  var line = Line()
-  for ch in prefix:
-    line.chunks.add ch
-    line.contentLen += ch.w
+  var line = prefix
   let depth = n.depth
-  addChunk(line, if isLast: "└── " else: "├── ",
-           connectorColor(opts.theme, depth))
+  let connector = if opts.color: connectorColor(opts.theme, depth) else: ""
+  addChunk(line, if isLast: "└── " else: "├── ", connector)
   let isGhost = n.ignored or n.hidden
-  let nameCol = if n.kind == kDir: dirColor(opts.theme, depth) else: ""
+  let nameCol = if opts.color and n.kind == kDir: dirColor(opts.theme, depth) else: ""
   if opts.icons:
     addChunk(line, iconFor(n), nameCol, dim = isGhost, bold = n.kind == kDir)
     addChunk(line, " ", nameCol)
   # Compact only the presentation; nodes retain their real paths and depths.
   # Keep visibility boundaries separate so hidden/ignored styling stays clear.
   var tail = n
-  var segments = @[n]
-  if opts.compact:
+  var segments: seq[Node]
+  if opts.compact and n.kind == kDir:
+    segments.add n
     while tail.kind == kDir and tail.children.len == 1:
       let child = tail.children[0]
       if child.kind != kDir or child.hidden != tail.hidden or
@@ -198,7 +198,7 @@ proc emitNode(n: Node, prefix: seq[Chunk], isLast: bool, opts: RenderOptions,
       remaining -= width
       if width < displayWidth(segment.name & "/"): break
   var name = if segments.len > 1: "" else: n.name
-  if n.kind == kDir and segments.len == 1: name.add "/"
+  if n.kind == kDir and segments.len <= 1: name.add "/"
   let (tn, _) = truncateRun(name, remaining)
   addChunk(line, tn, nameCol, dim = isGhost, bold = n.kind == kDir)
   if n.kind == kLink and n.linkTarget.len > 0:
@@ -214,22 +214,19 @@ proc emitNode(n: Node, prefix: seq[Chunk], isLast: bool, opts: RenderOptions,
     line.hasSize = true
   lines.add line
   if tail.kind == kDir and tail.children.len > 0:
-    var cp: seq[Chunk]
-    if depth == 0:
-      cp = @[]
-    else:
-      cp = prefix
+    var cp = prefix
+    if depth > 0:
       if isLast:
-        cp.add Chunk(txt: "    ", w: 4)
+        cp.addChunk("    ")
       else:
-        cp.add Chunk(txt: "│   ", fg: connectorColor(opts.theme, depth), w: 4)
+        cp.addChunk("│   ", connector)
     for i, c in tail.children:
       emitNode(c, cp, i == tail.children.len - 1, opts, lines, budget)
 
 proc renderTree*(root: Node, opts: RenderOptions, lines: var seq[Line]) =
   let reserved = if opts.sizes: 14 else: 0
   let budget = max(opts.termWidth - reserved, 8)
-  var line = Line()
+  var line = Line(color: opts.color)
   let rootCol = dirColor(opts.theme, 0)
   if opts.icons:
     addChunk(line, "\u{F07B}", rootCol, bold = true)
@@ -238,32 +235,35 @@ proc renderTree*(root: Node, opts: RenderOptions, lines: var seq[Line]) =
   addChunk(line, rn, rootCol, bold = true)
   addChunk(line, "/", rootCol, bold = true)
   lines.add line
+  let prefix = Line(color: opts.color)
   for i, c in root.children:
-    emitNode(c, @[], i == root.children.len - 1, opts, lines, budget)
+    emitNode(c, prefix, i == root.children.len - 1, opts, lines, budget)
 
-proc flatten(chunks: seq[Chunk], color: bool): string =
-  for c in chunks:
-    let styled = color and (c.fg.len > 0 or c.bold or c.dim)
-    if styled:
-      if c.fg.len > 0: result.add c.fg
-      if c.bold: result.add "\e[1m"
-      if c.dim: result.add "\e[2m"
-    result.add c.txt
-    if styled: result.add AnsiReset
-
-proc renderOutput*(lines: seq[Line], opts: RenderOptions): string =
+iterator outputChunks*(lines: seq[Line], opts: RenderOptions): string =
+  ## Align sizes across the whole tree, but buffer only a batch of complete
+  ## lines at a time for stdout.
+  const BatchSize = 64 * 1024
   var contentMax = 0
+  if opts.sizes:
+    for l in lines:
+      if l.contentLen > contentMax: contentMax = l.contentLen
+  let sizeCol = contentMax + 4
+  var batch = newStringOfCap(BatchSize)
   for l in lines:
-    if l.contentLen > contentMax: contentMax = l.contentLen
-  let sizeCol = if opts.sizes: contentMax + 4 else: 0
-  for l in lines:
-    result.add flatten(l.chunks, opts.color)
+    batch.add l.text
     if opts.sizes and l.hasSize:
       let sizeStr = humanSize(l.size)
       let pad = sizeCol - l.contentLen
-      if pad > 0: result.add spaces(pad)
-      if opts.color:
-        result.add "\e[2m" & sizeStr & AnsiReset
-      else:
-        result.add sizeStr
-    result.add "\n"
+      if pad > 0: batch.add spaces(pad)
+      if opts.color: batch.add "\e[2m"
+      batch.add sizeStr
+      if opts.color: batch.add AnsiReset
+    batch.add '\n'
+    if batch.len >= BatchSize:
+      yield batch
+      batch.setLen(0)
+  if batch.len > 0: yield batch
+
+proc renderOutput*(lines: seq[Line], opts: RenderOptions): string =
+  for batch in outputChunks(lines, opts):
+    result.add batch

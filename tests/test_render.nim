@@ -15,6 +15,24 @@ proc rendered(theme: ColorTheme, color = true): string =
   renderOutput(lines, opts)
 
 suite "tree rendering":
+  test "output batches keep complete rows and align to the widest later name":
+    let root = Node(name: "repo", kind: kDir)
+    for i in 0 ..< 3000:
+      root.children.add Node(name: "f", kind: kFile, depth: 1, size: 1)
+    root.children.add Node(name: "long-name", kind: kFile, depth: 1, size: 2)
+    let opts = RenderOptions(sizes: true, termWidth: 100)
+    var lines: seq[Line]
+    renderTree(root, opts, lines)
+    var output: string
+    var batches = 0
+    for batch in outputChunks(lines, opts):
+      check batch.endsWith("\n")
+      output.add batch
+      inc batches
+    check batches > 1
+    check output == "repo/\n" & repeat("├── f            1 B\n", 3000) &
+                    "└── long-name    2 B\n"
+
   test "named themes change structural colors":
     let purple = rendered(ctPurple)
     let green = rendered(ctGreen)
